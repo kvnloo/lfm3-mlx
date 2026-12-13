@@ -33,6 +33,22 @@ class Lfm3Config:
     def n_layers(self) -> int:
         return len(self.layer_types)
 
+    def cache_bits(self, bits=None, kv_bits_by_layer: dict[int, int] | None = None) -> tuple:
+        """Absolute layer indices. None keeps unquantized state; only full attention packs."""
+        if bits is not None and (type(bits) is not int or bits not in (4, 8)):
+            raise ValueError('invalid default KV bits')
+        plan = [bits if t == 'full_attention' else None for t in self.layer_types]
+        if kv_bits_by_layer is not None:
+            if not isinstance(kv_bits_by_layer, dict):
+                raise ValueError('expected layer dictionary')
+            for i, width in kv_bits_by_layer.items():
+                if (type(i) is not int or not 0 <= i < self.n_layers
+                        or self.layer_types[i] != 'full_attention'
+                        or type(width) is not int or width not in (4, 8)):
+                    raise ValueError('expected a full attention layer and 4 or 8 bits')
+                plan[i] = width
+        return tuple(plan)
+
     def count(self, kind: str) -> int:
         return sum(1 for t in self.layer_types if t == kind)
 

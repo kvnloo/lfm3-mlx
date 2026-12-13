@@ -343,7 +343,7 @@ class Dec13:
         cf, sf = mx.take(m.rt["full"][0], pos, axis=0), mx.take(m.rt["full"][1], pos, axis=0)
         cs_, ss_ = mx.take(m.rt["slide"][0], pos, axis=0), mx.take(m.rt["slide"][1], pos, axis=0)
         kv2, cs2, ai, ci = [], [], 0, 0
-        for l in m.layers[start:end]:
+        for layer_id, l in enumerate(m.layers[start:end], start):
             hn = l.operator_norm(x)
             if l.kind == "conv":
                 if "sconv" in self.fuse:
@@ -366,7 +366,7 @@ class Dec13:
                     k = a.k_norm(kp.reshape(B, 1, a.KV, a.hd)).transpose(0, 2, 1, 3)
                     q, k = rope(q, cos, sin), rope(k, cos, sin)
                 v = vp.reshape(B, 1, a.KV, a.hd).transpose(0, 2, 1, 3)
-                o, state = self._attend(a, q, k, v, pos if ragged else off, kv[ai], limit)
+                o, state = self._attend(a, q, k, v, pos if ragged else off, kv[ai], limit, layer_id)
                 kv2.append(state)
                 ai += 1
                 if "attn" in self.fuse:
@@ -381,7 +381,7 @@ class Dec13:
         lg = m.lm_head(m.embedding_norm(x))[:, -1, :]
         return (lg if ragged else mx.argmax(lg, axis=-1).astype(mx.int32)), kv2, cs2
 
-    def _attend(self, a, q, k, v, off, cache, limit):
+    def _attend(self, a, q, k, v, off, cache, limit, layer_id):
         kb, vb = cache
         pos = off.reshape(1)
         kb, vb = mx.slice_update(kb, k, pos, [2]), mx.slice_update(vb, v, pos, [2])
@@ -423,9 +423,11 @@ class Dec13:
 class RaggedDecoder(Dec13):
     """One input per slot per tick. Position zero resets a slot, including conv history."""
 
-    def __init__(self, model, width, bits=None, *, layers_per_quantum=None, sync=None):
+    def __init__(self, model, width, bits=None, *, layers_per_quantum=None, sync=None,
+                 kv_bits_by_layer: dict[int, int] | None = None):
         if bits not in (None, 4, 8) or width < 1:
             raise ValueError('invalid cache bits or width')
+        self.cache_bits = model.c.cache_bits(bits, kv_bits_by_layer)
         super().__init__(model, width, fuse=('sconv',))
         self.bits = bits
         c = model.c
@@ -434,6 +436,7 @@ class RaggedDecoder(Dec13):
         for i in self.attn_ids:
             a = model.layers[i].self_attn
             shape = (width, a.KV, a.win or model.maxT)
+            bits = self.cache_bits[i]
             pair = []
             for _ in range(2):
                 if a.win or not bits:
@@ -456,9 +459,9 @@ class RaggedDecoder(Dec13):
             self.blocks.append((fn, na, stop - start - na))
         self.project = mx.compile(lambda x: model.lm_head(model.embedding_norm(x))[:, -1, :]) if layers_per_quantum else None
 
-    def _attend(self, a, q, k, v, off, cache, limit):
+    def _attend(self, a, q, k, v, off, cache, limit, layer_id):
         pos = off
-        bits = None if a.win else self.bits
+        bits = self.cache_bits[layer_id]
         index = (pos % a.win if a.win else pos)[:, None, None, None]
         state = []
         for arrays, value in zip(cache, (k, v)):

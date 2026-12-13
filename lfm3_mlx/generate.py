@@ -57,7 +57,7 @@ def _schedule(requests, width, tick, decode):
 
 
 def generate(model, requests, *, width, bits=None, temp=0., top_p=1., decode=None,
-             layers_per_quantum=None, sync=None):
+             layers_per_quantum=None, sync=None, kv_bits_by_layer=None):
     """Yield (input index, generated IDs including stop, reason) in completion order."""
     requests = list(requests)
     if width < 1 or not math.isfinite(temp) or temp < 0 or not 0 < top_p <= 1:
@@ -73,7 +73,8 @@ def generate(model, requests, *, width, bits=None, temp=0., top_p=1., decode=Non
         return
     from .model import RaggedDecoder, mx
     width = min(width, len(requests))
-    d = RaggedDecoder(model, width, bits, layers_per_quantum=layers_per_quantum, sync=sync)
+    d = RaggedDecoder(model, width, bits, layers_per_quantum=layers_per_quantum, sync=sync,
+                      kv_bits_by_layer=kv_bits_by_layer)
 
     def tick(tokens, positions, draws):
         logits = d.logits(tokens, positions)
