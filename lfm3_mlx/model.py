@@ -333,14 +333,17 @@ class Dec13:
         mx.eval(t, self.kv, self.cs)
         return t
 
-    def _step(self, tok, off, kv, cs):
+    def _step(self, tok, off, kv, cs, limit=None, start=0, end=None):
         m, B = self.m, self.B
-        x = m.embed_tokens(tok.reshape(B, 1))
-        pos = off.reshape(1)
+        ragged = limit is not None
+        x = tok if start else m.embed_tokens(tok.reshape(B, 1))
+        pos = off.reshape(-1)
+        if ragged:
+            cs = [mx.where((pos == 0)[:, None, None], mx.zeros_like(s), s) for s in cs]
         cf, sf = mx.take(m.rt["full"][0], pos, axis=0), mx.take(m.rt["full"][1], pos, axis=0)
         cs_, ss_ = mx.take(m.rt["slide"][0], pos, axis=0), mx.take(m.rt["slide"][1], pos, axis=0)
         kv2, cs2, ai, ci = [], [], 0, 0
-        for l in m.layers:
+        for l in m.layers[start:end]:
             hn = l.operator_norm(x)
             if l.kind == "conv":
                 if "sconv" in self.fuse:
@@ -354,6 +357,8 @@ class Dec13:
                 a = l.self_attn
                 qp, kp, vp = a.q_proj(hn), a.k_proj(hn), a.v_proj(hn)
                 cos, sin = (cf, sf) if l.kind == "full_attention" else (cs_, ss_)
+                if ragged:
+                    cos, sin = cos[:, None, None, :], sin[:, None, None, :]
                 if "attn" in self.fuse:
                     q, k = fused_qkprep(qp, kp, a.q_norm.weight, a.k_norm.weight, cos, sin, self._eps, a.H, a.KV, B)
                 else:
@@ -361,20 +366,9 @@ class Dec13:
                     k = a.k_norm(kp.reshape(B, 1, a.KV, a.hd)).transpose(0, 2, 1, 3)
                     q, k = rope(q, cos, sin), rope(k, cos, sin)
                 v = vp.reshape(B, 1, a.KV, a.hd).transpose(0, 2, 1, 3)
-                kb, vb = kv[ai]
-                kb, vb = mx.slice_update(kb, k, pos, [2]), mx.slice_update(vb, v, pos, [2])
-                kv2.append((kb, vb))
+                o, state = self._attend(a, q, k, v, pos if ragged else off, kv[ai], limit)
+                kv2.append(state)
                 ai += 1
-                if a.win:
-                    st = mx.minimum(mx.maximum(off + 1 - a.win, 0), self.maxT - a.win)
-                    ks = mx.slice(kb, st.reshape(1), [2], (B, a.KV, a.win, a.hd))
-                    vs = mx.slice(vb, st.reshape(1), [2], (B, a.KV, a.win, a.hd))
-                    kj = (st + mx.arange(a.win, dtype=mx.int32))[None, :]
-                    mask = (kj <= off) & (off - kj < a.win)
-                else:
-                    ks, vs = kb, vb
-                    mask = mx.arange(self.maxT, dtype=mx.int32)[None, :] <= off
-                o = mx.fast.scaled_dot_product_attention(q, ks, vs, scale=a.scale, mask=mask)
                 if "attn" in self.fuse:
                     o = a.o_proj(fused_gate(o, a.gate_proj(hn), B * a.H * a.hd).reshape(B, 1, a.H * a.hd))
                 else:
@@ -382,8 +376,25 @@ class Dec13:
                     o = a.o_proj((o.transpose(0, 2, 1, 3) * g).reshape(B, 1, a.H * a.hd))
             x = l.post_operator_norm(o) + x
             x = x + l.post_ffn_norm(l.feed_forward(l.ffn_norm(x)))
+        if end is not None:
+            return x, kv2, cs2
         lg = m.lm_head(m.embedding_norm(x))[:, -1, :]
-        return mx.argmax(lg, axis=-1).astype(mx.int32), kv2, cs2
+        return (lg if ragged else mx.argmax(lg, axis=-1).astype(mx.int32)), kv2, cs2
+
+    def _attend(self, a, q, k, v, off, cache, limit):
+        kb, vb = cache
+        pos = off.reshape(1)
+        kb, vb = mx.slice_update(kb, k, pos, [2]), mx.slice_update(vb, v, pos, [2])
+        if a.win:
+            st = mx.minimum(mx.maximum(off + 1 - a.win, 0), self.maxT - a.win)
+            shape = (self.B, a.KV, a.win, a.hd)
+            ks, vs = (mx.slice(x, st.reshape(1), [2], shape) for x in (kb, vb))
+            kj = (st + mx.arange(a.win, dtype=mx.int32))[None, :]
+            mask = (kj <= off) & (off - kj < a.win)
+        else:
+            ks, vs = kb, vb
+            mask = mx.arange(self.maxT, dtype=mx.int32)[None, :] <= off
+        return mx.fast.scaled_dot_product_attention(q, ks, vs, scale=a.scale, mask=mask), (kb, vb)
 
     def step(self, tok):
         """tok [B] int32 -> next tok [B] int32 (lazy; the host never syncs inside a decode loop)."""
@@ -407,6 +418,83 @@ class Dec13:
             vb[:, :, :payload["n"], :] = v
             kv.append((kb, vb))
         self.kv, self.cs, self.off = kv, [mx.array(c) for c in payload["cs"]], payload["n"]
+
+
+class RaggedDecoder(Dec13):
+    """One input per slot per tick. Position zero resets a slot, including conv history."""
+
+    def __init__(self, model, width, bits=None, *, layers_per_quantum=None, sync=None):
+        if bits not in (None, 4, 8) or width < 1:
+            raise ValueError('invalid cache bits or width')
+        super().__init__(model, width, fuse=('sconv',))
+        self.bits = bits
+        c = model.c
+        self.cs = [mx.zeros((width, c.conv_k - 1, c.hidden), mx.bfloat16) for _ in self.conv_ids]
+        self.kv = []
+        for i in self.attn_ids:
+            a = model.layers[i].self_attn
+            shape = (width, a.KV, a.win or model.maxT)
+            pair = []
+            for _ in range(2):
+                if a.win or not bits:
+                    pair.append((mx.zeros((*shape, a.hd), mx.bfloat16),))
+                else:
+                    pair.append((mx.zeros((*shape, a.hd * bits // 32), mx.uint32),
+                                 mx.zeros((*shape, a.hd // 64), mx.bfloat16),
+                                 mx.zeros((*shape, a.hd // 64), mx.bfloat16)))
+            self.kv.append(tuple(pair))
+        self.sync = sync
+        self.blocks = []
+        stride = layers_per_quantum or c.n_layers
+        if stride < 1:
+            raise ValueError('invalid layer count')
+        for start in range(0, c.n_layers, stride):
+            stop = min(start + stride, c.n_layers)
+            end = stop if layers_per_quantum else None
+            fn = mx.compile(lambda *args, i=start, j=end: self._step(*args, start=i, end=j))
+            na = sum(start <= i < stop for i in self.attn_ids)
+            self.blocks.append((fn, na, stop - start - na))
+        self.project = mx.compile(lambda x: model.lm_head(model.embedding_norm(x))[:, -1, :]) if layers_per_quantum else None
+
+    def _attend(self, a, q, k, v, off, cache, limit):
+        pos = off
+        bits = None if a.win else self.bits
+        index = (pos % a.win if a.win else pos)[:, None, None, None]
+        state = []
+        for arrays, value in zip(cache, (k, v)):
+            parts = mx.quantize(value, group_size=64, bits=bits) if bits else (value,)
+            state.append(tuple(mx.put_along_axis(buf, mx.broadcast_to(index, part.shape), part, axis=2)
+                               for buf, part in zip(arrays, parts)))
+        length = a.win or limit
+        mask = mx.arange(length) <= pos[:, None, None, None]
+        keys, values = [tuple(x[:, :, :length] for x in entry) for entry in state]
+        if bits:
+            q = q.reshape(self.B, a.KV, a.H // a.KV, a.hd)
+            scores = mx.quantized_matmul(q * a.scale, *keys, transpose=True, group_size=64, bits=bits)
+            p = mx.softmax(mx.where(mask, scores, -float('inf')), axis=-1, precise=True)
+            out = mx.quantized_matmul(p, *values, transpose=False, group_size=64, bits=bits)
+            out = out.reshape(self.B, a.H, 1, a.hd)
+        else:
+            out = mx.fast.scaled_dot_product_attention(q, keys[0], values[0], scale=a.scale, mask=mask)
+        return out, tuple(state)
+
+    def logits(self, tokens, positions):
+        if len(tokens) != self.B or len(positions) != self.B or min(positions) < 0 or max(positions) >= self.maxT:
+            raise ValueError('invalid batch or context exceeded')
+        x, pos = mx.array(tokens), mx.array(positions)
+        limit = min(self.maxT, (max(positions) // 1024 + 1) * 1024)
+        ai = ci = 0
+        for fn, na, nc in self.blocks:
+            x, self.kv[ai:ai+na], self.cs[ci:ci+nc] = fn(x, pos, self.kv[ai:ai+na], self.cs[ci:ci+nc], limit)
+            if self.sync:
+                self.sync(x, self.kv[ai:ai+na], self.cs[ci:ci+nc])
+            ai += na
+            ci += nc
+        if self.project:
+            x = self.project(x)
+            if self.sync:
+                self.sync(x)
+        return x
 
 
 class Dec13Adapter:
