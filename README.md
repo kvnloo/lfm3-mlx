@@ -35,6 +35,18 @@ ENGRAM_ALLOW_GPU=1 LLM_GATE_PY=/path/to/llm_gate.py \
 
 The final stdout line is a single JSON object matching the `octave` `CommandTargetAdapter` contract (`ok`, `value` in ms/tok at `B=1`, `descriptor`, and `metrics`).
 
+## Measured Apple Silicon Benchmarks (`voltron-1.3-mini`)
+
+Measured on Apple M5 Max (36 GB UMA, `mlx 0.32.5`, `Akahsizrr/voltron-1.3-mini` rev `e764b6c2`, `prompt_len=128`, `new_tokens=64`, `maxT=1280`, fused `sconv,attn` kernels). Every row verified **`0 / 48` fused-vs-unfused greedy mismatches**, **`0 / 3,072` `B=64` lane mismatches**, and **`0` swap growth** across `B=1..64`.
+
+| Precision | Weights | `B=1` (`tok/s`, median [lo–hi]) | `B=8` | `B=16` | `B=32` | `B=64` (`tok/s`) | Sync `p99` (`ms`) | Peak RSS | Peak VRAM |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| **BF16** (`--bf16`, 5 reps) | `3.98 GB` | `85.3` `[84.6–85.5]` | `561` | `979` | `2,033` | **`3,246`** | `12.89` | `3.80 GiB` | `10.01 GiB` |
+| **Q4 `g64`** (default, 7 reps, warm GPU) | `1.50 GB` | `277.3` `[271.6–285.3]` | `1,757` | `3,289` | `4,244` | **`6,146`** | `3.78` | `3.79 GiB` | `7.70 GiB` |
+| **Q4 `g64` + Q3 `w2`** (`--q3-w2`, 7 reps) | `1.46 GB` | **`317.7`** `[312.8–318.9]` | `1,808` | `3,511` | `4,536` | **`6,121`** | **`3.56`** | `3.79 GiB` | `7.66 GiB` |
+
+*Limiters (`measured`):* `B=1` is weight-bandwidth bound (`~0.97 GB` active Q4 weights read per step; cold GPU P-state before warmup runs lower at `~180 tok/s`). Peak aggregate throughput sits at **`B=64`** (`6,121–6,146 tok/s`); testing `B=128` regressed `-17%` (`4,937 tok/s`, `13.62 GiB` VRAM) due to compute/cache saturation and paging pressure on 36 GB UMA.
+
 ## Integration with `engram`
 
 `Dec13Adapter` (`B=1`) and `BDec13Adapter` (`B=1..64`) implement the lease-gated runtime contract consumed lazily by `kvnloo/engram`'s `engram.mlx.lfm3_adapter`.
