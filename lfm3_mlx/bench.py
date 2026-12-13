@@ -157,6 +157,7 @@ def measure(a, keeper) -> tuple[dict, dict]:
             t0 = time.perf_counter()
             for _ in range(a.new_tokens):
                 t = dec.step(t)
+                mx.async_eval(t)
             mx.eval(t)
             rates.append(B * a.new_tokens / (time.perf_counter() - t0))
         rates.sort()
@@ -170,11 +171,13 @@ def measure(a, keeper) -> tuple[dict, dict]:
     wide = run(Dec13(m, a.wide, fuse), a.parity_tokens)
     lane_mism = sum(1 for i, step in enumerate(wide) for t in step if t != fus[i])
 
-    b1, _ = toks_per_s(1, fuse, a.reps)
+    b1, b1_all = toks_per_s(1, fuse, a.reps)
     ladder = {1: b1}
     for B in (8, 16, 32, a.wide):
         if B != 1 and B <= a.wide:
+            mx.clear_cache()
             ladder[B], _ = toks_per_s(B, fuse, max(2, a.reps - 2))
+    mx.clear_cache()
     dec = Dec13(m, 1, fuse)
     dec.start(prompt)
     run(dec, 4)
@@ -189,7 +192,9 @@ def measure(a, keeper) -> tuple[dict, dict]:
     p99 = lat[min(len(lat) - 1, int(0.99 * len(lat)))]
     metrics = {
         "tok_s_b1": b1,
-        "tok_s_b64": ladder[a.wide],
+        "tok_s_b1_lo": b1_all[0],
+        "tok_s_b1_hi": b1_all[-1],
+        "tok_s_b64": ladder.get(64, ladder[a.wide]),
         "peak_rss_gb": rss_gb(),
         "quantum_p99_ms": p99,
         "greedy_mismatches": float(mism),
