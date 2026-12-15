@@ -30,6 +30,15 @@ def success_payload(metrics: dict, descriptor: dict, detail: str = "ok") -> dict
     }
 
 
+def summary_payload(value: float, metrics: dict, descriptor: dict, detail: str = "ok") -> dict:
+    """Generic CommandTargetAdapter summary (any bench): `value` is the primary number, lower wins; fail closed on NaN."""
+    bad = [k for k, v in metrics.items() if isinstance(v, bool) or not isinstance(v, (int, float)) or not math.isfinite(v)]
+    if bad or isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(value):
+        raise ValueError(f"non-finite or non-numeric value/metrics: {bad or ['value']}")
+    return {"ok": True, "value": float(value), "detail": detail, "descriptor": dict(descriptor),
+            "metrics": {k: float(v) for k, v in metrics.items()}}
+
+
 def failure_payload(detail: str) -> dict:
     """Fail closed: no value, no metrics. octave treats ok=false as a rejection."""
     return {"ok": False, "detail": detail, "descriptor": {}, "metrics": {}}

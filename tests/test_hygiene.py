@@ -61,7 +61,7 @@ class HygieneTests(unittest.TestCase):
     def test_cpu_modules_stdlib_only(self):
         allowed = set(sys.stdlib_module_names) | {"lfm3_mlx"}
         bad = []
-        for name in ("__init__.py", "config.py", "octave_metrics.py", "bench.py"):
+        for name in ("__init__.py", "config.py", "octave_metrics.py", "bench.py", "hybrid_cache.py", "octave_prefix.py"):
             f = ROOT / "lfm3_mlx" / name
             tree = ast.parse(f.read_text(encoding="utf-8"))
             for node in tree.body:
